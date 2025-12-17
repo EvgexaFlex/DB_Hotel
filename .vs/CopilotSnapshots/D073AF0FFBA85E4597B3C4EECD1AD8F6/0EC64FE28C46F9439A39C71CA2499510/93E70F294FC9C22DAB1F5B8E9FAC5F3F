@@ -1,0 +1,199 @@
+﻿using System;
+using System.Linq;
+using System.Windows;
+using System.Windows.Controls;
+using Microsoft.EntityFrameworkCore;
+using HotelApp.Data;
+using HotelApp.Models;
+using System.Collections.Generic;
+
+namespace HotelApp
+{
+    public partial class MainWindow : Window
+    {
+        private HotelContext _context = new HotelContext();
+
+        public MainWindow()
+        {
+            InitializeComponent();
+        }
+
+        private void Window_Loaded(object sender, RoutedEventArgs e)
+        {
+            // Загрузка данных при старте
+            // Используем Load(), чтобы подтянуть данные в локальный кэш
+            _context.Hotels.Load();
+            GridHotels.ItemsSource = _context.Hotels.Local.ToObservableCollection();
+
+            _context.Clients.Load();
+            GridClients.ItemsSource = _context.Clients.Local.ToObservableCollection();
+        }
+
+        // --- ЛОГИКА MASTER-DETAIL (1:M) ---
+
+        private void GridHotels_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (GridHotels.SelectedItem is Hotel selectedHotel)
+            {
+                // Загружаем номера для выбранного отеля
+                _context.Entry(selectedHotel).Collection(h => h.Rooms).Load();
+                GridRooms.ItemsSource = selectedHotel.Rooms;
+            }
+            else
+            {
+                GridRooms.ItemsSource = null;
+            }
+        }
+
+        // --- CRUD ОПЕРАЦИИ ---
+
+        private void BtnAddHotel_Click(object sender, RoutedEventArgs e)
+        {
+            _context.Hotels.Local.Add(new Hotel { Name = "Новый отель", Address = "Адрес" });
+            GridHotels.Items.Refresh();
+        }
+
+        private void BtnDeleteHotel_Click(object sender, RoutedEventArgs e)
+        {
+            if (GridHotels.SelectedItem is Hotel hotel)
+            {
+                _context.Hotels.Remove(hotel);
+            }
+        }
+
+        private void BtnAddRoom_Click(object sender, RoutedEventArgs e)
+        {
+            if (GridHotels.SelectedItem is Hotel selectedHotel)
+            {
+                selectedHotel.Rooms.Add(new Room { RoomNumber = "101", Price = 1000, Status = "Active" });
+                GridRooms.Items.Refresh();
+            }
+            else
+            {
+                MessageBox.Show("Выберите отель!");
+            }
+        }
+
+        private void BtnDeleteRoom_Click(object sender, RoutedEventArgs e)
+        {
+            if (GridRooms.SelectedItem is Room room)
+            {
+                _context.Rooms.Remove(room);
+            }
+        }
+
+        private void BtnSave_Click(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                _context.SaveChanges();
+                MessageBox.Show("Данные сохранены!");
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show($"Ошибка: {ex.Message}");
+            }
+        }
+
+        private void BtnSaveClients_Click(object sender, RoutedEventArgs e)
+        {
+            _context.SaveChanges();
+            MessageBox.Show("Клиенты сохранены!");
+        }
+
+        // --- ПОИСК И ФИЛЬТРАЦИЯ ---
+
+        private void TxtSearchHotel_TextChanged(object sender, TextChangedEventArgs e)
+        {
+            var filter = TxtSearchHotel.Text.ToLower();
+            // Фильтрация локальных данных (без запроса в БД каждый раз)
+            var filtered = _context.Hotels.Local
+                .Where(h => h.Name != null && h.Name.ToLower().Contains(filter))
+                .ToList();
+            GridHotels.ItemsSource = filtered;
+        }
+
+        private void TxtFilterClient_TextChanged(object sender, TextChangedEventArgs e)
+        {
+            var filter = TxtFilterClient.Text.ToLower();
+            var filtered = _context.Clients.Local
+                .Where(c => c.FullName != null && c.FullName.ToLower().Contains(filter))
+                .ToList();
+            GridClients.ItemsSource = filtered;
+        }
+
+        // --- ОТЧЕТЫ ---
+
+        // Отчет 1: Перечень свободных номеров на дату
+        private void BtnReportFree_Click(object sender, RoutedEventArgs e)
+        {
+            DateTime date = DpReportDate.SelectedDate ?? DateTime.Now;
+
+            // Логика: Выбираем номера, которых нет в таблице Stay, пересекающейся с датой
+            var occupiedRoomIds = _context.Stays
+                .Where(s => s.CheckIn <= date && (s.CheckOut == null || s.CheckOut > date))
+                .Select(s => s.RoomId);
+
+            var freeRooms = _context.Rooms
+                .Where(r => !occupiedRoomIds.Contains(r.Id) && r.Status == "Active")
+                .Select(r => new
+                {
+                    Отель = r.Hotel.Name,
+                    Номер = r.RoomNumber,
+                    Цена = r.Price,
+                    Мест = r.Capacity
+                })
+                .OrderBy(x => x.Отель).ThenBy(x => x.Цена) // Сортировка
+                .ToList();
+
+            GridReports.ItemsSource = freeRooms;
+        }
+
+        // Отчет 2: Статистика (Свободно/Занято)
+        private void BtnReportStats_Click(object sender, RoutedEventArgs e)
+        {
+            DateTime date = DpReportDate.SelectedDate ?? DateTime.Now;
+
+            // Группировка и вычисления
+            var stats = _context.Rooms
+                .GroupBy(r => r.Hotel.Name)
+                .Select(g => new
+                {
+                    Отель = g.Key,
+                    Всего_номеров = g.Count(),
+                    Занято = g.Count(r => r.Stays.Any(s => s.CheckIn <= date && (s.CheckOut == null || s.CheckOut > date))),
+                    Свободно = g.Count(r => !r.Stays.Any(s => s.CheckIn <= date && (s.CheckOut == null || s.CheckOut > date)))
+                })
+                .ToList();
+
+            GridReports.ItemsSource = stats;
+        }
+
+        // Отчет 3: Посетители за период (формируется из 2+ таблиц: Clients, Stays, Rooms)
+        private void BtnReportVisitors_Click(object sender, RoutedEventArgs e)
+        {
+            DateTime dStart = DpStart.SelectedDate ?? DateTime.Now.AddMonths(-1);
+            DateTime dEnd = DpEnd.SelectedDate ?? DateTime.Now;
+
+            var report = _context.Stays
+                .Include(s => s.Client)
+                .Include(s => s.Room)
+                .ThenInclude(r => r.Hotel)
+                .Where(s => s.CheckIn >= dStart && s.CheckIn <= dEnd)
+                .Select(s => new
+                {
+                    ФИО_Клиента = s.Client.FullName,
+                    Телефон = s.Client.Phone,
+                    Отель = s.Room.Hotel.Name,
+                    Номер = s.Room.RoomNumber,
+                    Дата_Заезда = s.CheckIn,
+                    Дата_Выезда = s.CheckOut,
+                    Сумма_залога = s.Deposit
+                })
+                .OrderBy(x => x.Дата_Заезда) // Сортировка
+                .ToList();
+
+            GridReports.ItemsSource = report;
+        }
+    }
+}
